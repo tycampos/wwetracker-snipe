@@ -159,6 +159,48 @@ function placeProxyBid(string $itemId, float $maxBid, string $userToken): array 
     return ['code' => $code, 'body' => json_decode($res, true) ?? []];
 }
 
+// ── LISTING LOOKUP (fills in end time / title for bids saved without them) ──
+function ebayAppToken(): ?string {
+    static $tok = null, $exp = 0;
+    if ($tok && $exp > time() + 60) return $tok;
+    $ch = curl_init(EBAY_API_BASE . '/identity/v1/oauth2/token');
+    curl_setopt_array($ch, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_TIMEOUT        => 15,
+        CURLOPT_POST           => true,
+        CURLOPT_POSTFIELDS     => http_build_query([
+            'grant_type' => 'client_credentials',
+            'scope'      => 'https://api.ebay.com/oauth/api_scope',
+        ]),
+        CURLOPT_HTTPHEADER => [
+            'Content-Type: application/x-www-form-urlencoded',
+            'Authorization: Basic ' . base64_encode(EBAY_APP_ID . ':' . EBAY_CERT_ID),
+        ],
+    ]);
+    $res  = json_decode((string)curl_exec($ch), true);
+    $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
+    if ($code !== 200 || empty($res['access_token'])) { logMsg("App token failed: HTTP {$code}"); return null; }
+    $tok = $res['access_token'];
+    $exp = time() + (int)($res['expires_in'] ?? 7200);
+    return $tok;
+}
+
+function fetchListing(string $itemId): array {
+    $token = ebayAppToken();
+    if (!$token) return ['code' => 0, 'item' => []];
+    $ch = curl_init(EBAY_API_BASE . '/buy/browse/v1/item/get_item_by_legacy_id?legacy_item_id=' . $itemId);
+    curl_setopt_array($ch, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_TIMEOUT        => 15,
+        CURLOPT_HTTPHEADER     => ['Authorization: Bearer ' . $token, 'X-EBAY-C-MARKETPLACE-ID: EBAY_US'],
+    ]);
+    $res  = curl_exec($ch);
+    $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
+    return ['code' => $code, 'item' => json_decode((string)$res, true) ?? []];
+}
+
 // ── PREFLIGHT ────────────────────────────────────────────────
 if (SUPABASE_SERVICE_KEY === 'FIXSERVICEKEY' || EBAY_CERT_ID === 'FIXEBAYCERT') {
     logMsg('ABORT: SUPABASE_SERVICE_KEY and/or EBAY_CERT_ID not set (add them as GitHub secrets).');
@@ -170,6 +212,7 @@ logMsg('Snipe engine started — ' . (EBAY_SANDBOX ? 'SANDBOX' : 'PRODUCTION') .
 // ── MAIN LOOP ────────────────────────────────────────────────
 $deadline = time() + MAX_RUN_SECONDS;
 $handled  = [];   // bid ids already processed in this run (never fire twice)
+$lookupTried = [];   // bid id => last time we tried to look up its listing
 
 while (time() < $deadline) {
     $bids = supabaseGet('ebay_bids', [
@@ -178,6 +221,34 @@ while (time() < $deadline) {
         'item_end_time' => 'not.is.null',
     ]);
     if ($bids === null) { sleep(10); continue; }   // Supabase hiccup — retry, don't fire blind
+
+    // Bids saved without an end time (listing lookup failed in the browser): look them up here.
+    $missing = supabaseGet('ebay_bids', [
+        'select'        => 'id,ebay_item_id,item_title',
+        'status'        => 'in.(pending,active)',
+        'item_end_time' => 'is.null',
+    ]);
+    foreach ($missing ?? [] as $m) {
+        $mid = $m['id'];
+        if (isset($lookupTried[$mid]) && time() - $lookupTried[$mid] < 120) continue;   // don't hammer eBay
+        $lookupTried[$mid] = time();
+        $r = fetchListing($m['ebay_item_id']);
+        if ($r['code'] === 200 && !empty($r['item']['itemEndDate'])) {
+            if (!in_array('AUCTION', $r['item']['buyingOptions'] ?? [], true)) {
+                updateBid($mid, ['status' => 'failed', 'bid_result' => 'Not an auction (Buy It Now only) — nothing to snipe']);
+                logMsg("Bid {$mid} — item {$m['ebay_item_id']} is not an auction, marked failed");
+            } else {
+                updateBid($mid, ['item_end_time' => $r['item']['itemEndDate'], 'item_title' => $m['item_title'] ?: ($r['item']['title'] ?? null)]);
+                logMsg("Bid {$mid} — found end time {$r['item']['itemEndDate']}");
+                $bids = supabaseGet('ebay_bids', ['select' => '*', 'status' => 'in.(pending,active)', 'item_end_time' => 'not.is.null']) ?? $bids;
+            }
+        } elseif ($r['code'] === 404) {
+            updateBid($mid, ['status' => 'failed', 'bid_result' => 'Listing not found or already ended']);
+            logMsg("Bid {$mid} — listing {$m['ebay_item_id']} not found, marked failed");
+        } else {
+            logMsg("Bid {$mid} — listing lookup failed (HTTP {$r['code']}), will retry");
+        }
+    }
 
     $now = time();
     $due = [];
@@ -281,3 +352,4 @@ while (time() < $deadline) {
 }
 
 logMsg('Snipe engine finished');
+
