@@ -1,0 +1,28 @@
+name: eBay Snipe
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'     # GitHub may delay scheduled runs by several minutes; the engine's look-ahead covers this
+  workflow_dispatch:           # lets you run it by hand from the Actions tab
+
+concurrency:
+  group: ebay-snipe
+  cancel-in-progress: false    # never kill a run that is waiting to fire a bid
+
+jobs:
+  snipe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: curl, json
+      - name: Run snipe engine
+        run: php ebay-snipe.php
+        env:
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          EBAY_CERT_ID:         ${{ secrets.EBAY_CERT_ID }}
+          EBAY_DRY_RUN:         ${{ vars.EBAY_DRY_RUN || 'true' }}   # stays dry-run until you set the variable to false
+          EBAY_SANDBOX:         'false'
