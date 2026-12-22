@@ -12,7 +12,7 @@ concurrency:
 jobs:
   snipe:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: shivammathur/setup-php@v2
@@ -26,3 +26,5 @@ jobs:
           EBAY_CERT_ID:         ${{ secrets.EBAY_CERT_ID }}
           EBAY_DRY_RUN:         ${{ vars.EBAY_DRY_RUN || 'true' }}   # stays dry-run until you set the variable to false
           EBAY_SANDBOX:         'false'
+          LOOK_AHEAD_SECONDS:   '3600'   # start watching a bid 60 min out, so late or skipped cron runs can't miss it
+          MAX_RUN_SECONDS:      '4200'   # one run lasts up to 70 min
